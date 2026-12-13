@@ -367,8 +367,7 @@ const applyMotionState = (obj: ObjectHandle, resource: HueResource) => {
 
 const applyTemperatureState = (obj: ObjectHandle, resource: HueResource) => {
   if (resource.temperature) {
-    const val =
-      resource.temperature.temperature_report?.temperature ?? resource.temperature.temperature;
+    const val = resource.temperature.temperature_report?.temperature ?? resource.temperature.temperature;
     obj.set("temperature", Math.round(val * 10) / 10);
   }
 };
@@ -398,8 +397,7 @@ export default function (plugin: PluginAPI) {
   // ── Config object ───────────────────────────────────────
 
   const savedConfig = plugin.config.load<Record<string, unknown>>(plugin.pluginId);
-  let pollingInterval =
-    typeof savedConfig?.pollingInterval === "number" ? savedConfig.pollingInterval : 60000;
+  let pollingInterval = typeof savedConfig?.pollingInterval === "number" ? savedConfig.pollingInterval : 60000;
   let bridgeHost = typeof savedConfig?.bridgeHost === "string" ? savedConfig.bridgeHost : "";
 
   const configObject = plugin.registerObject(plugin.pluginId, { name: plugin.pluginId });
@@ -436,10 +434,7 @@ export default function (plugin: PluginAPI) {
 
   const registeredObjects = new Map<string, ObjectHandle>();
   // Map from Hue service UUID → { objectHandle, objectId, serviceType }
-  const serviceMap = new Map<
-    string,
-    { handle: ObjectHandle; objectId: string; type: string; deviceId: string }
-  >();
+  const serviceMap = new Map<string, { handle: ObjectHandle; objectId: string; type: string; deviceId: string }>();
   // Map from device UUID → list of service UUIDs for button name prefixing
   const deviceButtons = new Map<string, Array<{ rid: string; controlId?: number }>>();
 
@@ -600,9 +595,7 @@ export default function (plugin: PluginAPI) {
       }
     }
 
-    plugin.log.info(
-      `Registered ${objectId} (${deviceName}) — ${(device.services ?? []).length} service(s)`,
-    );
+    plugin.log.info(`Registered ${objectId} (${deviceName}) — ${(device.services ?? []).length} service(s)`);
   };
 
   // ── SSE event handler ──────────────────────────────────
@@ -673,9 +666,7 @@ export default function (plugin: PluginAPI) {
 
     try {
       // Fetch each resource type in parallel
-      const results = await Promise.allSettled(
-        RESOURCE_TYPES.map((type) => clipGet(host, appKey, type)),
-      );
+      const results = await Promise.allSettled(RESOURCE_TYPES.map((type) => clipGet(host, appKey, type)));
 
       // Index all resources by UUID
       const resourceMap = new Map<string, HueResource>();
@@ -701,11 +692,7 @@ export default function (plugin: PluginAPI) {
 
       // Register each device (skipping the bridge itself)
       for (const device of devices) {
-        if (
-          device.product_data?.model_id === "BSB002" ||
-          device.product_data?.model_id === "BSB003"
-        )
-          continue;
+        if (device.product_data?.model_id === "BSB002" || device.product_data?.model_id === "BSB003") continue;
         setupDevice(device, resourceMap);
       }
 
@@ -802,9 +789,7 @@ export default function (plugin: PluginAPI) {
     if (!bridgeConfig) {
       const host = bridgeHost || (await discoverBridge());
       if (!host) {
-        plugin.log.warn(
-          "No Hue bridge found. Set config.bridgeHost manually or ensure bridge is on the network.",
-        );
+        plugin.log.warn("No Hue bridge found. Set config.bridgeHost manually or ensure bridge is on the network.");
         return;
       }
 
