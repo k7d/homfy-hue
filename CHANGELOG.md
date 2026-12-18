@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- New devices are keyed by their bridge device ID instead of their name, so renaming a device in the Hue app keeps its Homfy object, name and history. Existing devices keep their current IDs.
+
+### Fixed
+
+- Object names set with `homfy object rename` or in the desktop app are no longer lost when the plugin restarts.
+
 ## [0.1.1] - 2026-03-23
 
 - Initial release

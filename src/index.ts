@@ -15,16 +15,19 @@
 //   devicePower — batteryLevel (integer, %)
 //
 // Each Hue device becomes a Homfy object, with services merged into one.
-// Naming convention: camelCased metadata name from the bridge.
+// Objects are keyed by the bridge's device UUID, so renaming a device keeps its object.
+// Homfy names them by camelCasing the bridge's device name; rename them with `homfy object rename`.
 //
 // Plugin config is exposed as properties on an object named "hue":
 //   homfy get hue.config                      — view all config
 //   homfy set hue.config.pollingInterval 30000 — update polling interval
 //   homfy set hue.config.bridgeHost 192.168.1.10 — manually set bridge IP
 
+import { statSync } from "node:fs";
+import { join } from "node:path";
 import { Bonjour } from "bonjour-service";
 import type { CieXy, ObjectHandle, PluginAPI } from "homfy";
-import { hexToXy, rgbToHex, toCamelCase, xyToRgb } from "homfy";
+import { hexToXy, rgbToHex, xyToRgb } from "homfy";
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -443,17 +446,25 @@ export default function (plugin: PluginAPI) {
 
   // ── Object setup ────────────────────────────────────────
 
+  // Object IDs by device UUID, from saved configs. Older versions derived object IDs from device names;
+  // a device renamed on the bridge then left a stale config behind, so the newest config wins.
+  const savedObjectIds = new Map<string, string>();
+  plugin.config
+    .list()
+    .map((objectId) => ({ objectId, mtime: statSync(join(plugin.config.dir, `${objectId}.json`)).mtimeMs }))
+    .toSorted((a, b) => a.mtime - b.mtime)
+    .forEach(({ objectId }) => {
+      const id = plugin.config.load<Partial<HueDeviceConfig>>(objectId)?.id;
+      if (typeof id === "string") savedObjectIds.set(id, objectId);
+    });
+
   const setupDevice = (device: HueResource, allResources: Map<string, HueResource>) => {
     const deviceName = device.metadata?.name ?? device.id;
-    const objectId = toCamelCase(deviceName);
-    if (!objectId) return;
+    const objectId = savedObjectIds.get(device.id) ?? device.id;
 
     if (registeredObjects.has(objectId)) return;
 
-    const obj = plugin.registerObject(objectId, { name: deviceName });
-    registeredObjects.set(objectId, obj);
-
-    // Save device config
+    // Save device config before registering: Homfy then adds the object name to the same file
     const deviceConfig: HueDeviceConfig = {
       id: device.id,
       displayName: deviceName,
@@ -462,7 +473,10 @@ export default function (plugin: PluginAPI) {
       productName: device.product_data?.product_name,
       services: device.services ?? [],
     };
-    plugin.config.save(objectId, deviceConfig);
+    plugin.config.save(objectId, { ...plugin.config.load<Record<string, unknown>>(objectId), ...deviceConfig });
+
+    const obj = plugin.registerObject(objectId, { name: deviceName });
+    registeredObjects.set(objectId, obj);
 
     // Collect button services to decide on prefixing
     const buttonServices: Array<{ rid: string; controlId?: number }> = [];
@@ -490,9 +504,9 @@ export default function (plugin: PluginAPI) {
                 on: { on: value },
               });
               obj.set("on", value as boolean);
-              plugin.log.info(`${objectId} → ${value ? "ON" : "OFF"}`);
+              plugin.log.info(`${deviceName} → ${value ? "ON" : "OFF"}`);
             } catch (e) {
-              plugin.log.error(`Failed to set ${objectId} on: ${(e as Error).message}`);
+              plugin.log.error(`Failed to set ${deviceName} on: ${(e as Error).message}`);
             }
           });
 
@@ -503,9 +517,9 @@ export default function (plugin: PluginAPI) {
                 dimming: { brightness: value },
               });
               obj.set("brightness", value as number);
-              plugin.log.info(`${objectId} → brightness ${value}`);
+              plugin.log.info(`${deviceName} → brightness ${value}`);
             } catch (e) {
-              plugin.log.error(`Failed to set ${objectId} brightness: ${(e as Error).message}`);
+              plugin.log.error(`Failed to set ${deviceName} brightness: ${(e as Error).message}`);
             }
           });
 
@@ -517,9 +531,9 @@ export default function (plugin: PluginAPI) {
                 color_temperature: { mirek },
               });
               obj.set("colorTemperature", value as number);
-              plugin.log.info(`${objectId} → colorTemp ${value}K (${mirek} mirek)`);
+              plugin.log.info(`${deviceName} → colorTemp ${value}K (${mirek} mirek)`);
             } catch (e) {
-              plugin.log.error(`Failed to set ${objectId} color temp: ${(e as Error).message}`);
+              plugin.log.error(`Failed to set ${deviceName} color temp: ${(e as Error).message}`);
             }
           });
 
@@ -532,9 +546,9 @@ export default function (plugin: PluginAPI) {
                 dimming: { brightness },
               });
               obj.set("color", value as string);
-              plugin.log.info(`${objectId} → color ${value}`);
+              plugin.log.info(`${deviceName} → color ${value}`);
             } catch (e) {
-              plugin.log.error(`Failed to set ${objectId} color: ${(e as Error).message}`);
+              plugin.log.error(`Failed to set ${deviceName} color: ${(e as Error).message}`);
             }
           });
 
