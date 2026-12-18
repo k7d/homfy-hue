@@ -208,7 +208,13 @@ const clipPut = (
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new Error(`CLIP PUT ${resource}/${id}: HTTP ${res.status} ${text}`);
+      let detail = text;
+      try {
+        detail = (JSON.parse(text) as ClipV2Response).errors?.map((e) => e.description).join(", ") || text;
+      } catch {
+        // Not JSON; keep the raw text
+      }
+      throw new Error(`CLIP PUT ${resource}/${id}: HTTP ${res.status} ${detail}`);
     }
   });
 
@@ -435,7 +441,8 @@ export default function (plugin: PluginAPI) {
     if (!bridgeHost) bridgeHost = savedBridge.host;
   }
 
-  const registeredObjects = new Map<string, ObjectHandle>();
+  // Map from device UUID → its object and the name the bridge last reported
+  const deviceObjects = new Map<string, { handle: ObjectHandle; objectId: string; name: string }>();
   // Map from Hue service UUID → { objectHandle, objectId, serviceType }
   const serviceMap = new Map<string, { handle: ObjectHandle; objectId: string; type: string; deviceId: string }>();
   // Map from device UUID → list of service UUIDs for button name prefixing
@@ -458,11 +465,26 @@ export default function (plugin: PluginAPI) {
       if (typeof id === "string") savedObjectIds.set(id, objectId);
     });
 
+  /** Show and remember a device name from the bridge, for example after a rename in the Hue app. */
+  const applyDeviceName = (deviceId: string, name: string) => {
+    const device = deviceObjects.get(deviceId);
+    if (!device || device.name === name) return;
+    device.name = name;
+    device.handle.setDisplayName(name);
+    plugin.config.save(device.objectId, {
+      ...plugin.config.load<Record<string, unknown>>(device.objectId),
+      displayName: name,
+    });
+  };
+
   const setupDevice = (device: HueResource, allResources: Map<string, HueResource>) => {
     const deviceName = device.metadata?.name ?? device.id;
     const objectId = savedObjectIds.get(device.id) ?? device.id;
 
-    if (registeredObjects.has(objectId)) return;
+    if (deviceObjects.has(device.id)) {
+      applyDeviceName(device.id, deviceName);
+      return;
+    }
 
     // Save device config before registering: Homfy then adds the object name to the same file
     const deviceConfig: HueDeviceConfig = {
@@ -476,7 +498,16 @@ export default function (plugin: PluginAPI) {
     plugin.config.save(objectId, { ...plugin.config.load<Record<string, unknown>>(objectId), ...deviceConfig });
 
     const obj = plugin.registerObject(objectId, { name: deviceName });
-    registeredObjects.set(objectId, obj);
+    const entry = { handle: obj, objectId, name: deviceName };
+    deviceObjects.set(device.id, entry);
+
+    obj.onDisplayNameSet(async (name) => {
+      if (!bridgeConfig) throw new Error("Not paired with a Hue bridge");
+      await clipPut(bridgeConfig.host, bridgeConfig.appKey, "device", device.id, { metadata: { name } });
+      const oldName = entry.name;
+      applyDeviceName(device.id, name);
+      plugin.log.info(`${oldName} renamed to ${name}`);
+    });
 
     // Collect button services to decide on prefixing
     const buttonServices: Array<{ rid: string; controlId?: number }> = [];
@@ -504,9 +535,9 @@ export default function (plugin: PluginAPI) {
                 on: { on: value },
               });
               obj.set("on", value as boolean);
-              plugin.log.info(`${deviceName} → ${value ? "ON" : "OFF"}`);
+              plugin.log.info(`${entry.name} → ${value ? "ON" : "OFF"}`);
             } catch (e) {
-              plugin.log.error(`Failed to set ${deviceName} on: ${(e as Error).message}`);
+              plugin.log.error(`Failed to set ${entry.name} on: ${(e as Error).message}`);
             }
           });
 
@@ -517,9 +548,9 @@ export default function (plugin: PluginAPI) {
                 dimming: { brightness: value },
               });
               obj.set("brightness", value as number);
-              plugin.log.info(`${deviceName} → brightness ${value}`);
+              plugin.log.info(`${entry.name} → brightness ${value}`);
             } catch (e) {
-              plugin.log.error(`Failed to set ${deviceName} brightness: ${(e as Error).message}`);
+              plugin.log.error(`Failed to set ${entry.name} brightness: ${(e as Error).message}`);
             }
           });
 
@@ -531,9 +562,9 @@ export default function (plugin: PluginAPI) {
                 color_temperature: { mirek },
               });
               obj.set("colorTemperature", value as number);
-              plugin.log.info(`${deviceName} → colorTemp ${value}K (${mirek} mirek)`);
+              plugin.log.info(`${entry.name} → colorTemp ${value}K (${mirek} mirek)`);
             } catch (e) {
-              plugin.log.error(`Failed to set ${deviceName} color temp: ${(e as Error).message}`);
+              plugin.log.error(`Failed to set ${entry.name} color temp: ${(e as Error).message}`);
             }
           });
 
@@ -546,9 +577,9 @@ export default function (plugin: PluginAPI) {
                 dimming: { brightness },
               });
               obj.set("color", value as string);
-              plugin.log.info(`${deviceName} → color ${value}`);
+              plugin.log.info(`${entry.name} → color ${value}`);
             } catch (e) {
-              plugin.log.error(`Failed to set ${deviceName} color: ${(e as Error).message}`);
+              plugin.log.error(`Failed to set ${entry.name} color: ${(e as Error).message}`);
             }
           });
 
@@ -617,6 +648,10 @@ export default function (plugin: PluginAPI) {
   const handleSseEvents = (events: SseEvent[]) => {
     for (const event of events) {
       for (const resource of event.data) {
+        if (resource.type === "device" && resource.metadata?.name) {
+          applyDeviceName(resource.id, resource.metadata.name);
+          continue;
+        }
         const mapping = serviceMap.get(resource.id);
         if (!mapping) continue;
 
@@ -710,7 +745,7 @@ export default function (plugin: PluginAPI) {
         setupDevice(device, resourceMap);
       }
 
-      plugin.log.info(`Synced ${registeredObjects.size} device(s) from bridge`);
+      plugin.log.info(`Synced ${deviceObjects.size} device(s) from bridge`);
     } catch (e) {
       plugin.log.error(`Full sync failed: ${(e as Error).message}`);
     }

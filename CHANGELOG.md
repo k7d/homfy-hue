@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Rename devices on the bridge from Homfy, and show names changed in the Hue app right away instead of after a restart. Requires a Homfy release with display-name support.
+
 ### Changed
 
 - New devices are keyed by their bridge device ID instead of their name, so renaming a device in the Hue app keeps its Homfy object, name and history. Existing devices keep their current IDs.
