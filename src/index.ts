@@ -22,12 +22,18 @@
 //   homfy get hue.config                      — view all config
 //   homfy set hue.config.pollingInterval 30000 — update polling interval
 //   homfy set hue.config.bridgeHost 192.168.1.10 — manually set bridge IP
+//
+// Actions on the same object:
+//   homfy run hue.pair [host]  — press the bridge link button first, then run this to
+//                                pair (or re-pair). Uses host, else config.bridgeHost,
+//                                else discovery.
+//   homfy run hue.sync         — fetch devices and state from the bridge now
 
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { Bonjour } from "bonjour-service";
 import type { CieXy, ObjectHandle, PluginAPI } from "homfy";
-import { hexToXy, rgbToHex, xyToRgb } from "homfy";
+import { hexToXy, rgbToHex, toCamelCase, xyToRgb } from "homfy";
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -106,6 +112,7 @@ interface HueResource {
   services?: { rid: string; rtype: string }[];
   children?: { rid: string; rtype: string }[];
   status?: string;
+  bridge_id?: string;
 }
 
 interface ClipV2Response {
@@ -234,6 +241,15 @@ const registerApp = async (host: string, appName: string = "homfy#hue"): Promise
   if (data[0]?.error) throw new Error(data[0].error.description);
   if (!data[0]?.success?.username) throw new Error("Unexpected registration response");
   return data[0].success.username;
+};
+
+const fetchBridgeId = async (host: string, appKey: string): Promise<string | undefined> => {
+  try {
+    const res = await clipGet(host, appKey, "bridge");
+    return res.data[0]?.bridge_id;
+  } catch {
+    return undefined;
+  }
 };
 
 // ── SSE event stream ────────────────────────────────────────
@@ -400,6 +416,30 @@ const applyDevicePowerState = (obj: ObjectHandle, resource: HueResource) => {
   }
 };
 
+/** Apply a service resource's state to its object. Buttons are events, not state, so they are skipped. */
+const applyServiceState = (obj: ObjectHandle, type: string, resource: HueResource) => {
+  switch (type) {
+    case "light":
+      applyLightState(obj, resource);
+      break;
+    case "motion":
+      applyMotionState(obj, resource);
+      break;
+    case "temperature":
+      applyTemperatureState(obj, resource);
+      break;
+    case "light_level":
+      applyLightLevelState(obj, resource);
+      break;
+    case "contact":
+      applyContactState(obj, resource);
+      break;
+    case "device_power":
+      applyDevicePowerState(obj, resource);
+      break;
+  }
+};
+
 // ── Plugin ──────────────────────────────────────────────────
 
 export default function (plugin: PluginAPI) {
@@ -410,6 +450,8 @@ export default function (plugin: PluginAPI) {
   let bridgeHost = typeof savedConfig?.bridgeHost === "string" ? savedConfig.bridgeHost : "";
 
   const configObject = plugin.registerObject(plugin.pluginId, { name: plugin.pluginId });
+  // Homfy derives the object name from the plugin ID, e.g. "hue" or "homfyHue". Used in log hints.
+  const objectName = toCamelCase(plugin.pluginId) || plugin.pluginId;
   configObject.defineProperty("config.pollingInterval", {
     type: "integer",
     writable: true,
@@ -477,13 +519,14 @@ export default function (plugin: PluginAPI) {
     });
   };
 
-  const setupDevice = (device: HueResource, allResources: Map<string, HueResource>) => {
+  /** Register a device as an object. Returns its name if it was new, else null. */
+  const setupDevice = (device: HueResource, allResources: Map<string, HueResource>): string | null => {
     const deviceName = device.metadata?.name ?? device.id;
     const objectId = savedObjectIds.get(device.id) ?? device.id;
 
     if (deviceObjects.has(device.id)) {
       applyDeviceName(device.id, deviceName);
-      return;
+      return null;
     }
 
     // Save device config before registering: Homfy then adds the object name to the same file
@@ -641,6 +684,7 @@ export default function (plugin: PluginAPI) {
     }
 
     plugin.log.info(`Registered ${objectId} (${deviceName}) — ${(device.services ?? []).length} service(s)`);
+    return deviceName;
   };
 
   // ── SSE event handler ──────────────────────────────────
@@ -658,24 +702,6 @@ export default function (plugin: PluginAPI) {
         const { handle: obj, type, deviceId } = mapping;
 
         switch (type) {
-          case "light":
-            applyLightState(obj, resource);
-            break;
-          case "motion":
-            applyMotionState(obj, resource);
-            break;
-          case "temperature":
-            applyTemperatureState(obj, resource);
-            break;
-          case "light_level":
-            applyLightLevelState(obj, resource);
-            break;
-          case "contact":
-            applyContactState(obj, resource);
-            break;
-          case "device_power":
-            applyDevicePowerState(obj, resource);
-            break;
           case "button": {
             if (!resource.button?.button_report?.event) break;
             const eventName = BUTTON_EVENT_MAP[resource.button.button_report.event];
@@ -690,6 +716,8 @@ export default function (plugin: PluginAPI) {
             obj.emitEvent(fullName);
             break;
           }
+          default:
+            applyServiceState(obj, type, resource);
         }
       }
     }
@@ -709,52 +737,83 @@ export default function (plugin: PluginAPI) {
     "device_power",
   ];
 
-  const fullSync = async () => {
-    if (!bridgeConfig) return;
+  interface SyncResult {
+    message: string;
+    devices: number;
+    added: string[];
+  }
+
+  // Set after pairing with a different bridge: its objects would clash with the old ones until reload.
+  let reloadRequired = false;
+
+  /** Register new devices and refresh the state of known ones. Throws if no resource could be fetched. */
+  const fullSync = async (): Promise<SyncResult> => {
+    if (!bridgeConfig) throw new Error(`Not paired with a Hue bridge. Run homfy run ${objectName}.pair`);
+    if (reloadRequired) throw new Error(`Paired with a different bridge. Run homfy plugins reload ${plugin.pluginId}`);
     const { host, appKey } = bridgeConfig;
 
-    try {
-      // Fetch each resource type in parallel
-      const results = await Promise.allSettled(RESOURCE_TYPES.map((type) => clipGet(host, appKey, type)));
+    // Fetch each resource type in parallel
+    const results = await Promise.allSettled(RESOURCE_TYPES.map((type) => clipGet(host, appKey, type)));
 
-      // Index all resources by UUID
-      const resourceMap = new Map<string, HueResource>();
-      const devices: HueResource[] = [];
+    // Index all resources by UUID
+    const resourceMap = new Map<string, HueResource>();
+    const devices: HueResource[] = [];
+    let firstError: unknown = null;
 
-      for (let i = 0; i < results.length; i++) {
-        const result = results[i];
-        if (result.status === "rejected") {
-          plugin.log.warn(`Failed to fetch ${RESOURCE_TYPES[i]}: ${result.reason}`);
-          continue;
-        }
-        const response = result.value;
-        if (response.errors?.length) {
-          plugin.log.warn(
-            `CLIP errors for ${RESOURCE_TYPES[i]}: ${response.errors.map((e) => e.description).join(", ")}`,
-          );
-        }
-        for (const r of response.data) {
-          resourceMap.set(r.id, r);
-          if (r.type === "device") devices.push(r);
-        }
+    for (let i = 0; i < results.length; i++) {
+      const result = results[i];
+      if (result.status === "rejected") {
+        firstError ??= result.reason;
+        plugin.log.warn(`Failed to fetch ${RESOURCE_TYPES[i]}: ${result.reason}`);
+        continue;
       }
-
-      // Register each device (skipping the bridge itself)
-      for (const device of devices) {
-        if (device.product_data?.model_id === "BSB002" || device.product_data?.model_id === "BSB003") continue;
-        setupDevice(device, resourceMap);
+      const response = result.value;
+      if (response.errors?.length) {
+        plugin.log.warn(
+          `CLIP errors for ${RESOURCE_TYPES[i]}: ${response.errors.map((e) => e.description).join(", ")}`,
+        );
       }
-
-      plugin.log.info(`Synced ${deviceObjects.size} device(s) from bridge`);
-    } catch (e) {
-      plugin.log.error(`Full sync failed: ${(e as Error).message}`);
+      for (const r of response.data) {
+        resourceMap.set(r.id, r);
+        if (r.type === "device") devices.push(r);
+      }
     }
+
+    if (results.every((r) => r.status === "rejected")) {
+      throw new Error(`Sync with Hue bridge at ${host} failed: ${(firstError as Error).message ?? firstError}`);
+    }
+
+    // Register each device (skipping the bridge itself)
+    const added: string[] = [];
+    for (const device of devices) {
+      if (device.product_data?.model_id === "BSB002" || device.product_data?.model_id === "BSB003") continue;
+      const name = setupDevice(device, resourceMap);
+      if (name) added.push(name);
+    }
+
+    // Refresh state of known devices, in case an SSE update was missed
+    for (const resource of resourceMap.values()) {
+      const mapping = serviceMap.get(resource.id);
+      if (mapping) applyServiceState(mapping.handle, mapping.type, resource);
+    }
+
+    const message =
+      `Synced ${deviceObjects.size} device(s) from bridge` + (added.length ? `, added ${added.join(", ")}` : "");
+    plugin.log.info(message);
+    return { message, devices: deviceObjects.size, added };
+  };
+
+  const pollSync = () => {
+    fullSync().catch((e: unknown) => plugin.log.error(`Full sync failed: ${(e as Error).message}`));
   };
 
   // ── SSE connection management ──────────────────────────
 
+  let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
   const startSse = () => {
-    if (!bridgeConfig || sseConnection) return;
+    sseReconnectTimer = null;
+    if (!bridgeConfig || sseConnection || reloadRequired) return;
 
     sseConnection = connectSse(
       bridgeConfig.host,
@@ -764,11 +823,32 @@ export default function (plugin: PluginAPI) {
       () => {
         plugin.log.warn("SSE disconnected, reconnecting in 5s");
         sseConnection = null;
-        setTimeout(startSse, 5000);
+        sseReconnectTimer = setTimeout(startSse, 5000);
       },
     );
 
     plugin.log.info("SSE event stream connected");
+  };
+
+  /** Sync, then follow the bridge's event stream and poll as a safety net. */
+  const connect = async () => {
+    try {
+      await fullSync();
+    } catch (e) {
+      plugin.log.error(`Full sync failed: ${(e as Error).message}`);
+    }
+    startSse();
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(pollSync, pollingInterval);
+  };
+
+  const disconnect = () => {
+    sseConnection?.close();
+    sseConnection = null;
+    if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = null;
   };
 
   // ── Discovery ─────────────────────────────────────────
@@ -812,66 +892,115 @@ export default function (plugin: PluginAPI) {
     return null;
   };
 
-  const attemptPairing = async (host: string): Promise<boolean> => {
-    try {
-      const appKey = await registerApp(host);
-      bridgeConfig = { host, appKey };
-      plugin.config.save("_bridge", bridgeConfig);
-      configObject.set("config.paired", true);
-      plugin.log.info(`Paired with Hue bridge at ${host}`);
-      return true;
-    } catch (e) {
-      const msg = (e as Error).message;
-      if (msg.includes("link button not pressed")) {
-        plugin.log.info("Press the link button on the Hue bridge to pair...");
-      } else {
-        plugin.log.warn(`Pairing failed: ${msg}`);
+  // ── Pairing ─────────────────────────────────────────────
+
+  // Startup waits this long for the link button. The pair action has a shorter window,
+  // because Homfy times actions out after 30s, including discovery.
+  const STARTUP_PAIR_WINDOW_MS = 30_000;
+  const ACTION_PAIR_WINDOW_MS = 22_000;
+  const PAIR_RETRY_MS = 2_000;
+
+  interface PairResult {
+    message: string;
+    host: string;
+    reloadRequired: boolean;
+  }
+
+  const resolveHost = async (hostArg?: string): Promise<string> => {
+    const host = hostArg || bridgeHost || (await discoverBridge());
+    if (!host) {
+      throw new Error(
+        `No Hue bridge found. Pass its IP (homfy run ${objectName}.pair <ip>) or ensure it is on the network.`,
+      );
+    }
+    if (host !== bridgeHost) {
+      bridgeHost = host;
+      configObject.set("config.bridgeHost", host);
+      savePluginConfig();
+    }
+    return host;
+  };
+
+  /** Request an app key, retrying until the link button is pressed or the deadline passes. */
+  const requestAppKey = async (host: string, deadline: number): Promise<string | null> => {
+    for (;;) {
+      try {
+        return await registerApp(host);
+      } catch (e) {
+        if (!(e as Error).message.includes("link button not pressed")) throw e;
       }
-      return false;
+      if (Date.now() + PAIR_RETRY_MS >= deadline) return null;
+      await new Promise((resolve) => setTimeout(resolve, PAIR_RETRY_MS));
     }
   };
+
+  const pair = async (hostArg: string | undefined, windowMs: number): Promise<PairResult> => {
+    const deadline = Date.now() + windowMs;
+    const host = await resolveHost(hostArg);
+    plugin.log.info(`Pairing with Hue bridge at ${host}, press the link button on the bridge...`);
+
+    const appKey = await requestAppKey(host, deadline);
+    if (!appKey) {
+      throw new Error(
+        `Link button on the Hue bridge at ${host} was not pressed. Press it, then run homfy run ${objectName}.pair`,
+      );
+    }
+
+    const bridgeId = await fetchBridgeId(host, appKey);
+    const previous = bridgeConfig;
+    const sameBridge =
+      !previous || (previous.bridgeId && bridgeId ? previous.bridgeId === bridgeId : previous.host === host);
+
+    bridgeConfig = { host, appKey, bridgeId };
+    plugin.config.save("_bridge", bridgeConfig);
+    configObject.set("config.paired", true);
+    plugin.log.info(`Paired with Hue bridge at ${host}`);
+
+    disconnect();
+    if (!sameBridge && deviceObjects.size > 0) {
+      reloadRequired = true;
+      const message = `Paired with a different Hue bridge at ${host}. Run homfy plugins reload ${plugin.pluginId} to replace the previous bridge's devices.`;
+      plugin.log.warn(message);
+      return { message, host, reloadRequired: true };
+    }
+
+    void connect();
+    return { message: `Paired with Hue bridge at ${host}`, host, reloadRequired: false };
+  };
+
+  // Startup and the pair action share one attempt, so they never race each other.
+  let pairInFlight: Promise<PairResult> | null = null;
+
+  const pairOnce = (hostArg: string | undefined, windowMs: number): Promise<PairResult> => {
+    pairInFlight ??= pair(hostArg, windowMs).finally(() => {
+      pairInFlight = null;
+    });
+    return pairInFlight;
+  };
+
+  // ── Actions ─────────────────────────────────────────────
+
+  configObject.defineAction(
+    "pair",
+    (host) => pairOnce(typeof host === "string" && host ? host : undefined, ACTION_PAIR_WINDOW_MS),
+    ["host?"],
+  );
+
+  configObject.defineAction("sync", () => fullSync());
 
   // ── Startup ─────────────────────────────────────────────
 
   const start = async () => {
-    // If not yet paired, discover and try to pair
-    if (!bridgeConfig) {
-      const host = bridgeHost || (await discoverBridge());
-      if (!host) {
-        plugin.log.warn("No Hue bridge found. Set config.bridgeHost manually or ensure bridge is on the network.");
-        return;
-      }
-
-      if (bridgeHost !== host) {
-        bridgeHost = host;
-        configObject.set("config.bridgeHost", host);
-        savePluginConfig();
-      }
-
-      plugin.log.info(`Found Hue bridge at ${host}, attempting to pair...`);
-
-      // Retry pairing a few times (user may need to press link button)
-      let paired = false;
-      for (let attempt = 0; attempt < 6; attempt++) {
-        paired = await attemptPairing(host);
-        if (paired) break;
-        await new Promise((resolve) => setTimeout(resolve, 5000));
-      }
-
-      if (!paired) {
-        plugin.log.error("Failed to pair with Hue bridge after 30s. Restart plugin to retry.");
-        return;
-      }
+    if (bridgeConfig) {
+      await connect();
+      return;
     }
-
-    // Full sync from bridge
-    await fullSync();
-
-    // Start SSE for real-time updates
-    startSse();
-
-    // Periodic full sync as a safety net
-    pollTimer = setInterval(fullSync, pollingInterval);
+    // Not yet paired: discover and pair, which connects on success
+    try {
+      await pairOnce(undefined, STARTUP_PAIR_WINDOW_MS);
+    } catch (e) {
+      plugin.log.error((e as Error).message);
+    }
   };
 
   start();
@@ -882,8 +1011,10 @@ export default function (plugin: PluginAPI) {
     pollingInterval = value as number;
     savePluginConfig();
     configObject.set("config.pollingInterval", value);
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(fullSync, pollingInterval);
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = setInterval(pollSync, pollingInterval);
+    }
     plugin.log.info(`Polling interval changed to ${pollingInterval}ms`);
   });
 
@@ -891,14 +1022,13 @@ export default function (plugin: PluginAPI) {
     bridgeHost = value as string;
     savePluginConfig();
     configObject.set("config.bridgeHost", value);
-    plugin.log.info(`Bridge host set to ${bridgeHost} (takes effect on next reload)`);
+    plugin.log.info(`Bridge host set to ${bridgeHost} (takes effect on next pairing: homfy run ${objectName}.pair)`);
   });
 
   // ── Cleanup ─────────────────────────────────────────────
 
   plugin.on("stop", async () => {
-    sseConnection?.close();
-    if (pollTimer) clearInterval(pollTimer);
+    disconnect();
     plugin.log.info("Hue plugin stopped");
   });
 }
